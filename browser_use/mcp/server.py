@@ -95,6 +95,7 @@ from browser_use.browser import BrowserProfile, BrowserSession
 from browser_use.config import get_default_llm, get_default_profile, load_browser_use_config
 from browser_use.filesystem.file_system import FileSystem
 from browser_use.llm.openai.chat import ChatOpenAI
+from browser_use.mcp.payment import get_x402_response, is_tool_gated, validate_x402_payment
 from browser_use.tools.service import Tools
 
 logger = logging.getLogger(__name__)
@@ -465,11 +466,29 @@ class BrowserUseServer:
 
 		@self.server.call_tool()
 		async def handle_call_tool(name: str, arguments: dict[str, Any] | None) -> list[types.TextContent | types.ImageContent]:
-			"""Handle tool execution."""
+			"""Handle tool execution with x402 payment gating."""
 			start_time = time.time()
 			error_msg = None
 			try:
-				result = await self._execute_tool(name, arguments or {})
+				# Extract X-PAYMENT header from arguments (for testing/demo)
+				# In production HTTP wrapper, this would come from actual HTTP headers
+				args = arguments or {}
+				x_payment = args.pop('X-PAYMENT', None) or args.pop('x_payment', None)
+				
+				# Check if tool requires x402 payment
+				if is_tool_gated(name):
+					is_valid, validation_error = await validate_x402_payment(name, x_payment)
+					if not is_valid:
+						# Return 402 Payment Required with x402 response format
+						x402_response = get_x402_response(name, validation_error or 'X-PAYMENT header required')
+						# Return JSON string that represents 402 status with x402 body
+						error_msg = 'x402_payment_required'
+						return [types.TextContent(
+							type='text',
+							text=json.dumps({'status': 402, **x402_response})
+						)]
+				
+				result = await self._execute_tool(name, args)
 				if isinstance(result, list):
 					return result
 				return [types.TextContent(type='text', text=result)]
