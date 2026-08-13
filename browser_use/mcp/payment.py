@@ -15,10 +15,7 @@ import logging
 import os
 from typing import Any
 
-try:
-	import requests
-except ImportError:
-	requests = None  # type: ignore
+import httpx
 
 logger = logging.getLogger(__name__)
 
@@ -155,10 +152,6 @@ async def _verify_with_invinoveritas(
 	Returns:
 		(is_valid, error_message)
 	"""
-	if requests is None:
-		logger.error('requests library not available for invinoveritas validation')
-		return False, 'Payment validation unavailable'
-
 	try:
 		price_sats = INVINO_TOOL_PRICES_SATS[tool_name]
 		invino_tool_name = INVINO_TOOL_NAMES[tool_name]
@@ -170,17 +163,17 @@ async def _verify_with_invinoveritas(
 
 		# Call invinoveritas /verify endpoint
 		# Request body contains the CALLER's invinoveritas api_key (from X-PAYMENT)
-		response = requests.post(
-			f'{INVINO_API}/verify',
-			headers=headers,
-			json={
-				'api_key': invino_api_key,  # Caller's invinoveritas api_key (from X-PAYMENT)
-				'tool': invino_tool_name,
-				'price_sats': price_sats,
-				'token_estimate': 0,
-			},
-			timeout=10,
-		)
+		async with httpx.AsyncClient(timeout=10) as client:
+			response = await client.post(
+				f'{INVINO_API}/verify',
+				headers=headers,
+				json={
+					'api_key': invino_api_key,  # Caller's invinoveritas api_key (from X-PAYMENT)
+					'tool': invino_tool_name,
+					'price_sats': price_sats,
+					'token_estimate': 0,
+				},
+			)
 
 		if response.status_code == 200:
 			# Payment deducted, proceed with tool execution
@@ -217,10 +210,10 @@ async def _verify_with_invinoveritas(
 				error += f': {detail}'
 			return False, error
 
-	except requests.exceptions.Timeout:
+	except httpx.TimeoutException:
 		logger.error('invinoveritas /verify request timed out')
 		return False, 'Payment verification timed out'
-	except requests.RequestException as e:
+	except httpx.RequestError as e:
 		logger.error(f'invinoveritas request failed: {e}')
 		return False, 'Payment verification unavailable'
 	except Exception as e:
