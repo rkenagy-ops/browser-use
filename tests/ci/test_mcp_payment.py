@@ -38,8 +38,8 @@ async def test_payment_http_client_is_reused() -> None:
 @pytest.mark.parametrize(
 	('tool_name', 'expected_price'),
 	[
-		('browser_extract_content', 100),
-		('retry_with_browser_use_agent', 1000),
+		('browser_extract_content', payment.INVINO_TOOL_PRICES_SATS['browser_extract_content']),
+		('retry_with_browser_use_agent', payment.INVINO_TOOL_PRICES_SATS['retry_with_browser_use_agent']),
 	],
 )
 async def test_invino_verify_uses_supported_schema(
