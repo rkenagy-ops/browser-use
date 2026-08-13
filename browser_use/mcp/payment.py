@@ -171,6 +171,10 @@ async def _verify_with_invinoveritas(
 	Returns:
 		(is_valid, error_message)
 	"""
+	invino_api = INVINO_API
+	if not invino_api:
+		return False, 'Payment gateway endpoint not configured'
+
 	try:
 		price_sats = INVINO_TOOL_PRICES_SATS[tool_name]
 		invino_tool_name = INVINO_TOOL_NAMES[tool_name]
@@ -184,7 +188,7 @@ async def _verify_with_invinoveritas(
 		# Request body contains the CALLER's invinoveritas api_key (from X-PAYMENT)
 		client = _get_http_client()
 		response = await client.post(
-			f'{INVINO_API}/verify',
+			f'{invino_api}/verify',
 			headers=headers,
 			json={
 				'api_key': invino_api_key,  # Caller's invinoveritas api_key (from X-PAYMENT)
@@ -203,9 +207,14 @@ async def _verify_with_invinoveritas(
 			# Insufficient balance or invalid api_key
 			try:
 				data = response.json()
-				message = data.get('message', 'Insufficient balance')
-				required_sats = data.get('required_sats', price_sats)
-				topup_url = data.get('topup_url', '')
+				detail = data.get('detail', data)
+				if not isinstance(detail, dict):
+					detail = data
+				message = detail.get('message', 'Insufficient balance')
+				required_sats = detail.get('required_sats', price_sats)
+				topup_url = detail.get('topup_url', '')
+				if topup_url.startswith('/'):
+					topup_url = f'{invino_api.rstrip("/")}{topup_url}'
 
 				error_msg = f'{message} (required: {required_sats} sats)'
 				if topup_url:

@@ -84,3 +84,28 @@ async def test_invino_validation_error_is_returned(monkeypatch: pytest.MonkeyPat
 
 	assert is_valid is False
 	assert error == 'Payment verification failed (422): invalid tool value'
+
+
+async def test_invino_nested_payment_required_detail_is_returned(monkeypatch: pytest.MonkeyPatch) -> None:
+	"""A FastAPI HTTPException 402 body should expose its nested payment details."""
+
+	async def fake_post(client: httpx.AsyncClient, url: str, **kwargs: Any) -> _FakeResponse:
+		return _FakeResponse(
+			402,
+			{
+				'detail': {
+					'message': 'Insufficient balance',
+					'required_sats': 100,
+					'topup_url': '/topup',
+					'note': 'Top up via Lightning',
+				}
+			},
+		)
+
+	monkeypatch.setattr(payment, 'INVINO_API', 'https://invino.example')
+	monkeypatch.setattr(payment.httpx.AsyncClient, 'post', fake_post)
+
+	is_valid, error = await payment.validate_x402_payment('browser_extract_content', 'ivv_underfunded_test_key')
+
+	assert is_valid is False
+	assert error == 'Insufficient balance (required: 100 sats) - top up at https://invino.example/topup'
