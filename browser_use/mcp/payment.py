@@ -219,4 +219,3 @@ async def _verify_with_invinoveritas(
 	except Exception as e:
 		logger.error(f'Unexpected error during payment validation: {e}')
 		return False, 'Payment verification error'
-		return False, 'Payment verification error'
