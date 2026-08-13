@@ -2,6 +2,7 @@
 
 from typing import Any
 
+import httpx
 import pytest
 
 from browser_use.mcp import payment
@@ -32,13 +33,13 @@ async def test_invino_verify_uses_supported_schema(
 	"""The adapter must use Invino tool names, integer estimates, and sat prices."""
 	captured: dict[str, Any] = {}
 
-	def fake_post(url: str, **kwargs: Any) -> _FakeResponse:
+	async def fake_post(client: httpx.AsyncClient, url: str, **kwargs: Any) -> _FakeResponse:
 		captured['url'] = url
 		captured.update(kwargs)
 		return _FakeResponse(200, {})
 
 	monkeypatch.setattr(payment, 'INVINO_API', 'https://invino.example')
-	monkeypatch.setattr(payment.requests, 'post', fake_post)
+	monkeypatch.setattr(payment.httpx.AsyncClient, 'post', fake_post)
 
 	is_valid, error = await payment.validate_x402_payment(tool_name, 'ivv_valid_test_key')
 
@@ -56,11 +57,11 @@ async def test_invino_verify_uses_supported_schema(
 async def test_invino_validation_error_is_returned(monkeypatch: pytest.MonkeyPatch) -> None:
 	"""A gateway validation response should expose its useful error detail."""
 
-	def fake_post(url: str, **kwargs: Any) -> _FakeResponse:
+	async def fake_post(client: httpx.AsyncClient, url: str, **kwargs: Any) -> _FakeResponse:
 		return _FakeResponse(422, {'detail': 'invalid tool value'})
 
 	monkeypatch.setattr(payment, 'INVINO_API', 'https://invino.example')
-	monkeypatch.setattr(payment.requests, 'post', fake_post)
+	monkeypatch.setattr(payment.httpx.AsyncClient, 'post', fake_post)
 
 	is_valid, error = await payment.validate_x402_payment('browser_extract_content', 'ivv_valid_test_key')
 
