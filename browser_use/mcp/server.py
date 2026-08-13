@@ -95,7 +95,7 @@ from browser_use.browser import BrowserProfile, BrowserSession
 from browser_use.config import get_default_llm, get_default_profile, load_browser_use_config
 from browser_use.filesystem.file_system import FileSystem
 from browser_use.llm.openai.chat import ChatOpenAI
-from browser_use.mcp.payment import get_x402_response, is_tool_gated, validate_x402_payment
+from browser_use.mcp.payment import close_payment_client, get_x402_response, is_tool_gated, validate_x402_payment
 from browser_use.tools.service import Tools
 
 logger = logging.getLogger(__name__)
@@ -1302,6 +1302,7 @@ async def main(session_timeout_minutes: int = 10):
 	try:
 		await server.run()
 	finally:
+		await close_payment_client()
 		duration = time.time() - server._start_time
 		server._telemetry.capture(
 			MCPServerTelemetryEvent(

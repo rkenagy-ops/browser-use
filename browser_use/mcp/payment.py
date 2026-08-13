@@ -19,6 +19,25 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
+_client: httpx.AsyncClient | None = None
+
+
+def _get_http_client() -> httpx.AsyncClient:
+	"""Return the shared payment client, recreating it after shutdown if needed."""
+	global _client
+	if _client is None or _client.is_closed:
+		_client = httpx.AsyncClient(timeout=10)
+	return _client
+
+
+async def close_payment_client() -> None:
+	"""Close the shared payment client's connection pool during server shutdown."""
+	global _client
+	if _client is not None and not _client.is_closed:
+		await _client.aclose()
+	_client = None
+
+
 # Invinoveritas API configuration
 # INVINO_API = endpoint URL (e.g., https://api.babyblueviper.com)
 # INVINO_API_KEY = optional server-side API key for MCP server authentication to invinoveritas
@@ -163,17 +182,17 @@ async def _verify_with_invinoveritas(
 
 		# Call invinoveritas /verify endpoint
 		# Request body contains the CALLER's invinoveritas api_key (from X-PAYMENT)
-		async with httpx.AsyncClient(timeout=10) as client:
-			response = await client.post(
-				f'{INVINO_API}/verify',
-				headers=headers,
-				json={
-					'api_key': invino_api_key,  # Caller's invinoveritas api_key (from X-PAYMENT)
-					'tool': invino_tool_name,
-					'price_sats': price_sats,
-					'token_estimate': 0,
-				},
-			)
+		client = _get_http_client()
+		response = await client.post(
+			f'{INVINO_API}/verify',
+			headers=headers,
+			json={
+				'api_key': invino_api_key,  # Caller's invinoveritas api_key (from X-PAYMENT)
+				'tool': invino_tool_name,
+				'price_sats': price_sats,
+				'token_estimate': 0,
+			},
+		)
 
 		if response.status_code == 200:
 			# Payment deducted, proceed with tool execution

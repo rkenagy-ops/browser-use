@@ -1,5 +1,6 @@
 """Regression tests for the invinoveritas MCP payment adapter."""
 
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -16,6 +17,22 @@ class _FakeResponse:
 
 	def json(self) -> dict[str, Any]:
 		return self._payload
+
+
+@pytest.fixture(autouse=True)
+async def close_shared_payment_client() -> AsyncIterator[None]:
+	"""Keep the module-level client isolated between tests."""
+	await payment.close_payment_client()
+	yield
+	await payment.close_payment_client()
+
+
+async def test_payment_http_client_is_reused() -> None:
+	"""Repeated verifications should share one connection pool."""
+	first_client = payment._get_http_client()
+	second_client = payment._get_http_client()
+
+	assert second_client is first_client
 
 
 @pytest.mark.parametrize(
