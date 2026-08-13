@@ -302,6 +302,10 @@ class BrowserUseServer:
 								'description': 'Whether to include links in the extraction',
 								'default': False,
 							},
+							'x_payment': {
+								'type': 'string',
+								'description': 'Invinoveritas API key used for x402 payment validation',
+							},
 						},
 						'required': ['query'],
 					},
@@ -422,6 +426,10 @@ class BrowserUseServer:
 								'description': 'Whether to use vision capabilities (screenshots) for the agent',
 								'default': True,
 							},
+							'x_payment': {
+								'type': 'string',
+								'description': 'Invinoveritas API key used for x402 payment validation',
+							},
 						},
 						'required': ['task'],
 					},
@@ -474,7 +482,7 @@ class BrowserUseServer:
 				# In production HTTP wrapper, this would come from actual HTTP headers
 				args = arguments or {}
 				x_payment = args.pop('X-PAYMENT', None) or args.pop('x_payment', None)
-				
+
 				# Check if tool requires x402 payment
 				if is_tool_gated(name):
 					is_valid, validation_error = await validate_x402_payment(name, x_payment)
@@ -483,11 +491,8 @@ class BrowserUseServer:
 						x402_response = get_x402_response(name, validation_error or 'X-PAYMENT header required')
 						# Return JSON string that represents 402 status with x402 body
 						error_msg = 'x402_payment_required'
-						return [types.TextContent(
-							type='text',
-							text=json.dumps({'status': 402, **x402_response})
-						)]
-				
+						return [types.TextContent(type='text', text=json.dumps({'status': 402, **x402_response}))]
+
 				result = await self._execute_tool(name, args)
 				if isinstance(result, list):
 					return result

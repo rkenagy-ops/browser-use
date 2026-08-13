@@ -33,11 +33,27 @@ X402_VERSION = 1
 BASE_USDC_NETWORK = 'base'
 USDC_ADDRESS = os.getenv('USDC_ADDRESS')  # USDC on Base
 
-# Tool pricing (in atomic USDC units, where 1 USDC = 1e6 units)
-# Converted to satoshi-equivalent for invinoveritas /verify endpoint
+# Amounts advertised in the x402 response, in atomic USDC units
+# (1 USDC = 1,000,000 units). These values must never be sent to an API that
+# expects satoshis: atomic USDC and sats are unrelated units.
 GATED_TOOL_COSTS = {
-	'retry_with_browser_use_agent': 1_000_000,  # 1 USDC per agent run = 1,000,000 sats (atomic)
-	'browser_extract_content': 100_000,  # 0.1 USDC per extraction = 100,000 sats (atomic)
+	'retry_with_browser_use_agent': 1_000_000,  # 1 USDC per agent run
+	'browser_extract_content': 100_000,  # 0.1 USDC per extraction
+}
+
+# invinoveritas /verify debits a prepaid balance denominated in sats. Keep its
+# prices separate and configurable so an atomic-USDC amount is never charged as
+# satoshis by mistake.
+INVINO_TOOL_PRICES_SATS = {
+	'retry_with_browser_use_agent': int(os.getenv('INVINO_AGENT_PRICE_SATS', '1000')),
+	'browser_extract_content': int(os.getenv('INVINO_EXTRACT_PRICE_SATS', '100')),
+}
+
+# /verify accepts a fixed tool vocabulary. Map Browser Use MCP tool names to the
+# closest supported invinoveritas billing category.
+INVINO_TOOL_NAMES = {
+	'retry_with_browser_use_agent': 'browse',
+	'browser_extract_content': 'browse',
 }
 
 
@@ -53,12 +69,10 @@ def get_x402_response(
 ) -> dict[str, Any]:
 	"""
 	Generate x402 JSON response for payment-required (402) status.
-	
+
 	"""
 	if receiving_wallet is None:
-		receiving_wallet = os.getenv(
-			'X402_RECEIVING_WALLET'
-		)
+		receiving_wallet = os.getenv('X402_RECEIVING_WALLET')
 
 	max_amount = GATED_TOOL_COSTS.get(tool_name, 1_000_000)
 
@@ -84,14 +98,14 @@ async def validate_x402_payment(
 ) -> tuple[bool, str | None]:
 	"""
 	Validate X-PAYMENT header (invinoveritas api_key) via invinoveritas /verify.
-	
+
 	X-PAYMENT carries the caller's invinoveritas api_key.
 	We call /verify to check their balance and atomically debit if valid.
-	
+
 	Args:
 		tool_name: Name of the tool being called
 		x_payment_header: Value of X-PAYMENT header (invinoveritas api_key)
-	
+
 	Returns:
 		(is_valid, error_message)
 		- is_valid=True: Payment is valid, proceed with tool execution
@@ -120,24 +134,24 @@ async def _verify_with_invinoveritas(
 ) -> tuple[bool, str | None]:
 	"""
 	Call invinoveritas /verify endpoint to validate balance and debit payment.
-	
+
 	Request:
 		POST /verify
 		{
 			"api_key": <caller's invinoveritas api_key>,
 			"tool": <tool_name>,
-			"price_sats": <cost in atomic units>,
+			"price_sats": <cost in satoshis>,
 			"token_estimate": <optional usage estimate>
 		}
-	
+
 	Response:
 		200 OK: Payment deducted, proceed with tool execution
 		402 Payment Required: {message, required_sats, topup_url}
-	
+
 	Args:
 		tool_name: Name of the tool being called
 		invino_api_key: Caller's invinoveritas API key (from X-PAYMENT header)
-	
+
 	Returns:
 		(is_valid, error_message)
 	"""
@@ -146,7 +160,8 @@ async def _verify_with_invinoveritas(
 		return False, 'Payment validation unavailable'
 
 	try:
-		price_sats = GATED_TOOL_COSTS.get(tool_name, 1_000_000)
+		price_sats = INVINO_TOOL_PRICES_SATS[tool_name]
+		invino_tool_name = INVINO_TOOL_NAMES[tool_name]
 
 		# Build request headers (optional server-side auth)
 		headers = {'Content-Type': 'application/json'}
@@ -160,9 +175,9 @@ async def _verify_with_invinoveritas(
 			headers=headers,
 			json={
 				'api_key': invino_api_key,  # Caller's invinoveritas api_key (from X-PAYMENT)
-				'tool': tool_name,
+				'tool': invino_tool_name,
 				'price_sats': price_sats,
-				'token_estimate': None,
+				'token_estimate': 0,
 			},
 			timeout=10,
 		)
@@ -179,11 +194,11 @@ async def _verify_with_invinoveritas(
 				message = data.get('message', 'Insufficient balance')
 				required_sats = data.get('required_sats', price_sats)
 				topup_url = data.get('topup_url', '')
-				
-				error_msg = f"{message} (required: {required_sats} sats)"
+
+				error_msg = f'{message} (required: {required_sats} sats)'
 				if topup_url:
-					error_msg += f" - top up at {topup_url}"
-				
+					error_msg += f' - top up at {topup_url}'
+
 				logger.debug(f'✗ Insufficient balance for {tool_name}: {error_msg}')
 				return False, error_msg
 			except (json.JSONDecodeError, KeyError):
@@ -191,10 +206,16 @@ async def _verify_with_invinoveritas(
 
 		else:
 			# Unexpected HTTP status
-			logger.error(
-				f'invinoveritas /verify error ({response.status_code}): {response.text}'
-			)
-			return False, f'Payment verification failed ({response.status_code})'
+			logger.error(f'invinoveritas /verify error ({response.status_code}): {response.text}')
+			try:
+				data = response.json()
+				detail = data.get('detail') or data.get('message')
+			except (json.JSONDecodeError, ValueError, AttributeError):
+				detail = None
+			error = f'Payment verification failed ({response.status_code})'
+			if detail:
+				error += f': {detail}'
+			return False, error
 
 	except requests.exceptions.Timeout:
 		logger.error('invinoveritas /verify request timed out')
