@@ -213,7 +213,7 @@ async def _verify_with_invinoveritas(
 				message = detail.get('message', 'Insufficient balance')
 				required_sats = detail.get('required_sats', price_sats)
 				topup_url = detail.get('topup_url', '')
-				if isinstance(topup_url, str) and topup_url.startswith('/'):					
+				if isinstance(topup_url, str) and topup_url.startswith('/'):
 					topup_url = f'{invino_api.rstrip("/")}{topup_url}'
 				error_msg = f'{message} (required: {required_sats} sats)'
 				if topup_url:
