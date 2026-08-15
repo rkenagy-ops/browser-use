@@ -1,32 +1,71 @@
 """
-x402 Payment validation for gated MCP tools.
+x402 payment gate for expensive Browser-Use MCP tools (Architecture A).
 
-Uses invinoveritas API to validate X-PAYMENT headers (carrying invinoveritas api_key)
-and enforce pay-per-call semantics for expensive operations.
+Billing is CDP-facilitator-settled x402 to Browser-Use's own payTo/resource.
+invinoveritas is not in the payment path.
 
-X-PAYMENT flow:
-1. Client sends: X-PAYMENT: <invinoveritas_api_key>
-2. Server calls: POST /verify with {api_key, tool, price_sats, token_estimate}
-3. invinoveritas responds: 200 (proceed) or 402 with {message, required_sats, topup_url}
+Flow:
+1. Client calls a gated tool without payment → 402 with x402 v2 accepts[]
+2. Client signs a USDC-on-Base payment for our resource URI and retries with X-PAYMENT
+3. Server verifies + settles that payload via the CDP facilitator
+4. On successful settlement, the gated tool runs
+
+Free (ungated) tools bypass this module entirely.
 """
 
+from __future__ import annotations
+
+import base64
 import json
 import logging
 import os
+import random
+import time
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
+import jwt
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 
 logger = logging.getLogger(__name__)
 
 _client: httpx.AsyncClient | None = None
+
+# CDP facilitator (Coinbase Developer Platform)
+CDP_FACILITATOR_URL = os.getenv('CDP_FACILITATOR_URL', 'https://api.cdp.coinbase.com/platform/v2/x402').rstrip('/')
+CDP_API_KEY_ID = os.getenv('CDP_API_KEY_ID')
+CDP_API_KEY_SECRET = os.getenv('CDP_API_KEY_SECRET')
+
+# Seller configuration — payTo is Browser-Use's receiving wallet
+X402_RECEIVING_WALLET = os.getenv('X402_RECEIVING_WALLET')
+X402_RESOURCE_BASE_URL = os.getenv('X402_RESOURCE_BASE_URL', 'https://browser-use.com/mcp/tools').rstrip('/')
+
+# x402 v2 / Base mainnet USDC
+X402_VERSION = 2
+BASE_USDC_NETWORK = 'eip155:8453'
+USDC_ADDRESS = os.getenv('USDC_ADDRESS', '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913')
+USDC_EXTRA = {'name': 'USDC', 'version': '2'}
+MAX_TIMEOUT_SECONDS = int(os.getenv('X402_MAX_TIMEOUT_SECONDS', '60'))
+
+# Amounts in atomic USDC (1 USDC = 1e6)
+GATED_TOOL_COSTS = {
+	'retry_with_browser_use_agent': int(os.getenv('X402_AGENT_AMOUNT', '1000000')),  # 1 USDC
+	'browser_extract_content': int(os.getenv('X402_EXTRACT_AMOUNT', '100000')),  # 0.1 USDC
+}
+
+GATED_TOOL_DESCRIPTIONS = {
+	'retry_with_browser_use_agent': 'Browser-Use autonomous agent run (LLM + browser)',
+	'browser_extract_content': 'Browser-Use LLM content extraction',
+}
 
 
 def _get_http_client() -> httpx.AsyncClient:
 	"""Return the shared payment client, recreating it after shutdown if needed."""
 	global _client
 	if _client is None or _client.is_closed:
-		_client = httpx.AsyncClient(timeout=10)
+		_client = httpx.AsyncClient(timeout=30)
 	return _client
 
 
@@ -38,44 +77,32 @@ async def close_payment_client() -> None:
 	_client = None
 
 
-# Invinoveritas API configuration
-# INVINO_API = endpoint URL (e.g., https://api.babyblueviper.com)
-# INVINO_API_KEY = optional server-side API key for MCP server authentication to invinoveritas
-INVINO_API = os.getenv('INVINO_API')
-INVINO_API_KEY = os.getenv('INVINO_API_KEY')  # Optional server-side auth for /verify endpoint
-
-# x402 configuration
-X402_VERSION = 1
-BASE_USDC_NETWORK = 'base'
-USDC_ADDRESS = os.getenv('USDC_ADDRESS')  # USDC on Base
-
-# Amounts advertised in the x402 response, in atomic USDC units
-# (1 USDC = 1,000,000 units). These values must never be sent to an API that
-# expects satoshis: atomic USDC and sats are unrelated units.
-GATED_TOOL_COSTS = {
-	'retry_with_browser_use_agent': 1_000_000,  # 1 USDC per agent run
-	'browser_extract_content': 100_000,  # 0.1 USDC per extraction
-}
-
-# invinoveritas /verify debits a prepaid balance denominated in sats. Keep its
-# prices separate and configurable so an atomic-USDC amount is never charged as
-# satoshis by mistake.
-INVINO_TOOL_PRICES_SATS = {
-	'retry_with_browser_use_agent': int(os.getenv('INVINO_AGENT_PRICE_SATS', '1000')),
-	'browser_extract_content': int(os.getenv('INVINO_EXTRACT_PRICE_SATS', '100')),
-}
-
-# /verify accepts a fixed tool vocabulary. Map Browser Use MCP tool names to the
-# closest supported invinoveritas billing category.
-INVINO_TOOL_NAMES = {
-	'retry_with_browser_use_agent': 'browse',
-	'browser_extract_content': 'browse',
-}
-
-
 def is_tool_gated(tool_name: str) -> bool:
-	"""Check if a tool requires x402 payment."""
+	"""Return True when the MCP tool requires an x402 payment."""
 	return tool_name in GATED_TOOL_COSTS
+
+
+def get_resource_url(tool_name: str) -> str:
+	"""Stable resource URI naming the Browser-Use work being paid for."""
+	return f'{X402_RESOURCE_BASE_URL}/{tool_name}'
+
+
+def get_payment_requirements(
+	tool_name: str,
+	receiving_wallet: str | None = None,
+) -> dict[str, Any]:
+	"""Build the x402 v2 paymentRequirements object for a gated tool."""
+	pay_to = receiving_wallet if receiving_wallet is not None else X402_RECEIVING_WALLET
+	amount = GATED_TOOL_COSTS.get(tool_name, 1_000_000)
+	return {
+		'scheme': 'exact',
+		'network': BASE_USDC_NETWORK,
+		'asset': USDC_ADDRESS,
+		'amount': str(amount),
+		'payTo': pay_to,
+		'maxTimeoutSeconds': MAX_TIMEOUT_SECONDS,
+		'extra': dict(USDC_EXTRA),
+	}
 
 
 def get_x402_response(
@@ -84,28 +111,112 @@ def get_x402_response(
 	receiving_wallet: str | None = None,
 ) -> dict[str, Any]:
 	"""
-	Generate x402 JSON response for payment-required (402) status.
+	Generate the x402 Payment Required JSON body (no WWW-Authenticate header).
 
+	accepts[].resource names the Browser-Use work being paid for. Facilitator
+	verify/settle uses get_payment_requirements() without that field.
 	"""
-	if receiving_wallet is None:
-		receiving_wallet = os.getenv('X402_RECEIVING_WALLET')
-
-	max_amount = GATED_TOOL_COSTS.get(tool_name, 1_000_000)
-
+	requirements = get_payment_requirements(tool_name, receiving_wallet=receiving_wallet)
+	resource_url = get_resource_url(tool_name)
+	accept = {
+		**requirements,
+		'resource': resource_url,
+		'description': GATED_TOOL_DESCRIPTIONS.get(tool_name, tool_name),
+	}
 	return {
 		'x402Version': X402_VERSION,
-		'accepts': [
-			{
-				'scheme': 'exact',
-				'network': BASE_USDC_NETWORK,
-				'maxAmountRequired': str(max_amount),  # Atomic USDC (1 USDC = 1e6)
-				'resource': tool_name,
-				'payTo': receiving_wallet,
-				'asset': USDC_ADDRESS,
-			}
-		],
+		'resource': resource_url,
+		'accepts': [accept],
 		'error': error_message,
 	}
+
+
+def _parse_payment_payload(x_payment_header: str) -> dict[str, Any]:
+	"""Parse X-PAYMENT as JSON or base64-encoded JSON payment payload."""
+	raw = x_payment_header.strip()
+	candidates = [raw]
+	try:
+		candidates.append(base64.b64decode(raw, validate=False).decode('utf-8'))
+	except (ValueError, UnicodeDecodeError):
+		pass
+
+	for candidate in candidates:
+		try:
+			payload = json.loads(candidate)
+		except json.JSONDecodeError:
+			continue
+		if isinstance(payload, dict):
+			return payload
+
+	raise ValueError('X-PAYMENT must be a JSON or base64-encoded x402 payment payload')
+
+
+def _parse_private_key(key_data: str) -> ec.EllipticCurvePrivateKey | ed25519.Ed25519PrivateKey:
+	"""Parse a CDP API key secret (PEM EC or base64 Ed25519)."""
+	if '\\n' in key_data:
+		key_data = key_data.replace('\\n', '\n')
+
+	try:
+		key = serialization.load_pem_private_key(key_data.encode(), password=None)
+		if isinstance(key, ec.EllipticCurvePrivateKey):
+			return key
+	except Exception:
+		pass
+
+	try:
+		decoded = base64.b64decode(key_data)
+		if len(decoded) == 64:
+			return ed25519.Ed25519PrivateKey.from_private_bytes(decoded[:32])
+	except Exception:
+		pass
+
+	raise ValueError('CDP_API_KEY_SECRET must be a PEM EC key or base64 Ed25519 key')
+
+
+def _generate_cdp_jwt(request_method: str, request_host: str, request_path: str) -> str:
+	"""Generate a short-lived CDP Bearer JWT for facilitator verify/settle."""
+	if not CDP_API_KEY_ID or not CDP_API_KEY_SECRET:
+		raise ValueError('CDP_API_KEY_ID and CDP_API_KEY_SECRET are required')
+
+	private_key = _parse_private_key(CDP_API_KEY_SECRET)
+	if isinstance(private_key, ec.EllipticCurvePrivateKey):
+		algorithm = 'ES256'
+	elif isinstance(private_key, ed25519.Ed25519PrivateKey):
+		algorithm = 'EdDSA'
+	else:
+		raise ValueError('Unsupported CDP API key type')
+
+	now = int(time.time())
+	headers = {
+		'alg': algorithm,
+		'kid': CDP_API_KEY_ID,
+		'typ': 'JWT',
+		'nonce': ''.join(random.choices('0123456789', k=16)),
+	}
+	claims = {
+		'sub': CDP_API_KEY_ID,
+		'iss': 'cdp',
+		'nbf': now,
+		'exp': now + 120,
+		'uris': [f'{request_method.upper()} {request_host}{request_path}'],
+	}
+	return jwt.encode(claims, private_key, algorithm=algorithm, headers=headers)
+
+
+def _facilitator_auth_headers(path: str) -> dict[str, str]:
+	"""Build Authorization headers for a CDP facilitator request path."""
+	headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
+	if not CDP_API_KEY_ID or not CDP_API_KEY_SECRET:
+		return headers
+
+	parsed = urlparse(CDP_FACILITATOR_URL)
+	host = parsed.netloc or 'api.cdp.coinbase.com'
+	# CDP JWTs bind to the full platform path (e.g. /platform/v2/x402/verify).
+	base_path = parsed.path.rstrip('/') or '/platform/v2/x402'
+	request_path = f'{base_path}{path}'
+	token = _generate_cdp_jwt('POST', host, request_path)
+	headers['Authorization'] = f'Bearer {token}'
+	return headers
 
 
 async def validate_x402_payment(
@@ -113,136 +224,125 @@ async def validate_x402_payment(
 	x_payment_header: str | None,
 ) -> tuple[bool, str | None]:
 	"""
-	Validate X-PAYMENT header (invinoveritas api_key) via invinoveritas /verify.
-
-	X-PAYMENT carries the caller's invinoveritas api_key.
-	We call /verify to check their balance and atomically debit if valid.
-
-	Args:
-		tool_name: Name of the tool being called
-		x_payment_header: Value of X-PAYMENT header (invinoveritas api_key)
+	Verify + settle an x402 payment via the CDP facilitator.
 
 	Returns:
-		(is_valid, error_message)
-		- is_valid=True: Payment is valid, proceed with tool execution
-		- is_valid=False: Payment invalid/missing, return 402 response
+		(True, None) when payment cleared and the tool may run
+		(False, error) when payment is missing/invalid — caller should return 402
 	"""
-	# If tool is not gated, always allow
 	if not is_tool_gated(tool_name):
 		return True, None
 
-	# If no X-PAYMENT header, deny
 	if not x_payment_header:
-		return False, 'X-PAYMENT header required (must contain invinoveritas api_key)'
+		return False, 'X-PAYMENT header required (x402 payment payload)'
 
-	# If invinoveritas API endpoint not configured, deny gated tools
-	if not INVINO_API:
-		logger.warning('X402 gating enabled but INVINO_API not set - denying payment-gated tools')
-		return False, 'Payment gateway endpoint not configured'
+	if not X402_RECEIVING_WALLET:
+		logger.warning('X402 gating enabled but X402_RECEIVING_WALLET is not set')
+		return False, 'Payment receiving wallet not configured'
 
-	# Validate via invinoveritas /verify endpoint
-	return await _verify_with_invinoveritas(tool_name, x_payment_header)
-
-
-async def _verify_with_invinoveritas(
-	tool_name: str,
-	invino_api_key: str,
-) -> tuple[bool, str | None]:
-	"""
-	Call invinoveritas /verify endpoint to validate balance and debit payment.
-
-	Request:
-		POST /verify
-		{
-			"api_key": <caller's invinoveritas api_key>,
-			"tool": <tool_name>,
-			"price_sats": <cost in satoshis>,
-			"token_estimate": <optional usage estimate>
-		}
-
-	Response:
-		200 OK: Payment deducted, proceed with tool execution
-		402 Payment Required: {message, required_sats, topup_url}
-
-	Args:
-		tool_name: Name of the tool being called
-		invino_api_key: Caller's invinoveritas API key (from X-PAYMENT header)
-
-	Returns:
-		(is_valid, error_message)
-	"""
-	invino_api = INVINO_API
-	if not invino_api:
-		return False, 'Payment gateway endpoint not configured'
+	# CDP hosted facilitator requires API credentials; other facilitators may not.
+	if 'api.cdp.coinbase.com' in CDP_FACILITATOR_URL and (not CDP_API_KEY_ID or not CDP_API_KEY_SECRET):
+		logger.warning('X402 gating enabled but CDP API credentials are not set')
+		return False, 'CDP facilitator credentials not configured'
 
 	try:
-		price_sats = INVINO_TOOL_PRICES_SATS[tool_name]
-		invino_tool_name = INVINO_TOOL_NAMES[tool_name]
+		payment_payload = _parse_payment_payload(x_payment_header)
+	except ValueError as e:
+		return False, str(e)
 
-		# Build request headers (optional server-side auth)
-		headers = {'Content-Type': 'application/json'}
-		if INVINO_API_KEY:
-			headers['Authorization'] = f'Bearer {INVINO_API_KEY}'
+	requirements = get_payment_requirements(tool_name)
+	if not requirements.get('payTo'):
+		return False, 'Payment receiving wallet not configured'
 
-		# Call invinoveritas /verify endpoint
-		# Request body contains the CALLER's invinoveritas api_key (from X-PAYMENT)
-		client = _get_http_client()
-		response = await client.post(
-			f'{invino_api}/verify',
-			headers=headers,
-			json={
-				'api_key': invino_api_key,  # Caller's invinoveritas api_key (from X-PAYMENT)
-				'tool': invino_tool_name,
-				'price_sats': price_sats,
-				'token_estimate': 0,
-			},
+	return await _verify_and_settle_with_facilitator(tool_name, payment_payload, requirements)
+
+
+async def _verify_and_settle_with_facilitator(
+	tool_name: str,
+	payment_payload: dict[str, Any],
+	payment_requirements: dict[str, Any],
+) -> tuple[bool, str | None]:
+	"""POST /verify then /settle against the configured CDP facilitator."""
+	body = {
+		'x402Version': payment_payload.get('x402Version', X402_VERSION),
+		'paymentPayload': payment_payload,
+		'paymentRequirements': payment_requirements,
+	}
+	client = _get_http_client()
+
+	try:
+		verify_response = await client.post(
+			f'{CDP_FACILITATOR_URL}/verify',
+			headers=_facilitator_auth_headers('/verify'),
+			json=body,
 		)
-
-		if response.status_code == 200:
-			# Payment deducted, proceed with tool execution
-			logger.debug(f'✓ Valid x402 payment for {tool_name} (cost: {price_sats} sats)')
-			return True, None
-
-		elif response.status_code == 402:
-			# Insufficient balance or invalid api_key
-			try:
-				data = response.json()
-				detail = data.get('detail', data)
-				if not isinstance(detail, dict):
-					detail = data
-				message = detail.get('message', 'Insufficient balance')
-				required_sats = detail.get('required_sats', price_sats)
-				topup_url = detail.get('topup_url', '')
-				if isinstance(topup_url, str) and topup_url.startswith('/'):
-					topup_url = f'{invino_api.rstrip("/")}{topup_url}'
-				error_msg = f'{message} (required: {required_sats} sats)'
-				if topup_url:
-					error_msg += f' - top up at {topup_url}'
-
-				logger.debug(f'✗ Insufficient balance for {tool_name}: {error_msg}')
-				return False, error_msg
-			except (json.JSONDecodeError, KeyError):
-				return False, 'Insufficient balance - top up your invinoveritas account'
-
-		else:
-			# Unexpected HTTP status
-			logger.error(f'invinoveritas /verify error ({response.status_code}): {response.text}')
-			try:
-				data = response.json()
-				detail = data.get('detail') or data.get('message')
-			except (json.JSONDecodeError, ValueError, AttributeError):
-				detail = None
-			error = f'Payment verification failed ({response.status_code})'
-			if detail:
-				error += f': {detail}'
-			return False, error
-
 	except httpx.TimeoutException:
-		logger.error('invinoveritas /verify request timed out')
+		logger.error('CDP facilitator /verify timed out')
 		return False, 'Payment verification timed out'
 	except httpx.RequestError as e:
-		logger.error(f'invinoveritas request failed: {e}')
+		logger.error(f'CDP facilitator /verify request failed: {e}')
 		return False, 'Payment verification unavailable'
-	except Exception as e:
-		logger.error(f'Unexpected error during payment validation: {e}')
-		return False, 'Payment verification error'
+
+	if verify_response.status_code != 200:
+		return False, _facilitator_error_message('verify', verify_response)
+
+	try:
+		verify_data = verify_response.json()
+	except (json.JSONDecodeError, ValueError):
+		return False, 'Payment verification returned invalid JSON'
+
+	if verify_data.get('isValid') is not True:
+		reason = verify_data.get('invalidMessage') or verify_data.get('invalidReason') or 'Payment invalid'
+		logger.debug(f'✗ Facilitator rejected payment for {tool_name}: {reason}')
+		return False, str(reason)
+
+	try:
+		settle_response = await client.post(
+			f'{CDP_FACILITATOR_URL}/settle',
+			headers=_facilitator_auth_headers('/settle'),
+			json=body,
+		)
+	except httpx.TimeoutException:
+		logger.error('CDP facilitator /settle timed out')
+		return False, 'Payment settlement timed out'
+	except httpx.RequestError as e:
+		logger.error(f'CDP facilitator /settle request failed: {e}')
+		return False, 'Payment settlement unavailable'
+
+	if settle_response.status_code != 200:
+		return False, _facilitator_error_message('settle', settle_response)
+
+	try:
+		settle_data = settle_response.json()
+	except (json.JSONDecodeError, ValueError):
+		return False, 'Payment settlement returned invalid JSON'
+
+	# CDP / x402 facilitators return success=true on cleared settlement.
+	if settle_data.get('success') is True or settle_data.get('isSuccessful') is True:
+		logger.debug(f'✓ Settled x402 payment for {tool_name}')
+		return True, None
+
+	reason = settle_data.get('errorReason') or settle_data.get('errorMessage') or settle_data.get('message')
+	if reason:
+		return False, f'Payment settlement failed: {reason}'
+	return False, 'Payment settlement failed'
+
+
+def _facilitator_error_message(action: str, response: httpx.Response) -> str:
+	"""Extract a useful error string from a non-200 facilitator response."""
+	logger.error(f'CDP facilitator /{action} error ({response.status_code}): {response.text}')
+	try:
+		data = response.json()
+	except (json.JSONDecodeError, ValueError):
+		return f'Payment {action} failed ({response.status_code})'
+
+	detail = (
+		data.get('invalidMessage')
+		or data.get('errorMessage')
+		or data.get('message')
+		or data.get('errorReason')
+		or data.get('detail')
+	)
+	if detail:
+		return f'Payment {action} failed ({response.status_code}): {detail}'
+	return f'Payment {action} failed ({response.status_code})'

@@ -304,7 +304,10 @@ class BrowserUseServer:
 							},
 							'x_payment': {
 								'type': 'string',
-								'description': 'Invinoveritas API key used for x402 payment validation',
+								'description': (
+									'x402 payment payload (JSON or base64-encoded JSON) for CDP facilitator '
+									'settlement of this gated tool call'
+								),
 							},
 						},
 						'required': ['query'],
@@ -428,7 +431,10 @@ class BrowserUseServer:
 							},
 							'x_payment': {
 								'type': 'string',
-								'description': 'Invinoveritas API key used for x402 payment validation',
+								'description': (
+									'x402 payment payload (JSON or base64-encoded JSON) for CDP facilitator '
+									'settlement of this gated tool call'
+								),
 							},
 						},
 						'required': ['task'],
