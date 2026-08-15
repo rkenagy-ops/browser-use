@@ -170,7 +170,9 @@ async def test_base64_payment_payload_is_accepted(payment_env: None, monkeypatch
 
 async def test_facilitator_invalid_payment_is_rejected(payment_env: None, monkeypatch: pytest.MonkeyPatch) -> None:
 	async def fake_post(client: httpx.AsyncClient, url: str, **kwargs: Any) -> _FakeResponse:
-		return _FakeResponse(200, {'isValid': False, 'invalidReason': 'insufficient_funds', 'invalidMessage': 'Insufficient funds'})
+		return _FakeResponse(
+			200, {'isValid': False, 'invalidReason': 'insufficient_funds', 'invalidMessage': 'Insufficient funds'}
+		)
 
 	monkeypatch.setattr(payment.httpx.AsyncClient, 'post', fake_post)
 
